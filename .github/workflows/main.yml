@@ -1,0 +1,202 @@
+
+name: RDP
+
+on:
+  workflow_dispatch:
+
+jobs:
+  secure-rdp:
+    runs-on: windows-latest
+    timeout-minutes: 360
+
+    steps:
+      - name: Detect Hardware
+        shell: pwsh
+        run: |
+          Write-Host "=== HARDWARE DETECTADO ==="
+
+          Get-CimInstance Win32_Processor |
+            Select-Object Name, NumberOfCores, NumberOfLogicalProcessors |
+            Format-List
+
+          Get-CimInstance Win32_ComputerSystem |
+            Select-Object TotalPhysicalMemory |
+            Format-List
+
+          Get-CimInstance Win32_VideoController |
+            Select-Object Name, AdapterRAM, DriverVersion |
+            Format-List
+
+      - name: Optimize Windows Performance
+        shell: pwsh
+        run: |
+          powercfg /setactive SCHEME_MIN
+
+          Write-Host "Performance configuration applied."
+
+      - name: Configure RDP
+        shell: pwsh
+        run: |
+          Set-ItemProperty `
+            -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' `
+            -Name fDenyTSConnections `
+            -Value 0 `
+            -Force
+
+          Set-ItemProperty `
+            -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+            -Name UserAuthentication `
+            -Value 1 `
+            -Force
+
+          Enable-NetFirewallRule -DisplayGroup "Remote Desktop"
+
+          Get-NetFirewallRule -DisplayGroup "Remote Desktop" |
+            Set-NetFirewallRule -RemoteAddress "100.64.0.0/10"
+
+          Set-Service -Name TermService -StartupType Automatic
+          Start-Service -Name TermService
+
+          Write-Host "RDP configured."
+
+      - name: Create RDP User
+        shell: pwsh
+        env:
+          RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:RDP_PASSWORD)) {
+            throw "RDP_PASSWORD secret is missing."
+          }
+
+          $securePass = ConvertTo-SecureString `
+            $env:RDP_PASSWORD `
+            -AsPlainText `
+            -Force
+
+          $user = Get-LocalUser `
+            -Name "RDP" `
+            -ErrorAction SilentlyContinue
+
+          if ($user) {
+            Set-LocalUser -Name "RDP" -Password $securePass
+          }
+          else {
+            New-LocalUser `
+              -Name "RDP" `
+              -Password $securePass `
+              -AccountNeverExpires
+          }
+
+          Add-LocalGroupMember `
+            -Group "Remote Desktop Users" `
+            -Member "RDP" `
+            -ErrorAction SilentlyContinue
+
+          Write-Host "RDP user successfully configured."
+
+      - name: Install Tailscale
+        shell: pwsh
+        run: |
+          $tsUrl = "https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi"
+
+          $installerPath = "$env:TEMP\tailscale.msi"
+
+          Invoke-WebRequest `
+            -Uri $tsUrl `
+            -OutFile $installerPath
+
+          Start-Process msiexec.exe `
+            -ArgumentList "/i `"$installerPath`" /quiet /norestart" `
+            -Wait
+
+          Remove-Item $installerPath -Force
+
+          Write-Host "Tailscale installed."
+
+      - name: Connect Tailscale
+        shell: pwsh
+        env:
+          TAILSCALE_AUTH_KEY: ${{ secrets.TAILSCALE_AUTH_KEY }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:TAILSCALE_AUTH_KEY)) {
+            throw "TAILSCALE_AUTH_KEY secret is missing."
+          }
+
+          $tsExe = "$env:ProgramFiles\Tailscale\tailscale.exe"
+
+          & $tsExe up `
+            --authkey="$env:TAILSCALE_AUTH_KEY" `
+            --hostname="gh-runner-$env:GITHUB_RUN_ID"
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Tailscale connection failed."
+          }
+
+          $tsIP = $null
+
+          for ($i = 0; $i -lt 20; $i++) {
+            $tsIP = (& $tsExe ip -4 | Select-Object -First 1).Trim()
+
+            if ($tsIP) {
+              break
+            }
+
+            Start-Sleep -Seconds 5
+          }
+
+          if (-not $tsIP) {
+            throw "Tailscale IP was not assigned."
+          }
+
+          "TAILSCALE_IP=$tsIP" >> $env:GITHUB_ENV
+
+          Write-Host "Tailscale connected."
+
+      - name: Verify RDP
+        shell: pwsh
+        run: |
+          Write-Host "Checking RDP connectivity..."
+
+          $connected = $false
+
+          for ($i = 0; $i -lt 12; $i++) {
+            $result = Test-NetConnection `
+              -ComputerName $env:TAILSCALE_IP `
+              -Port 3389 `
+              -WarningAction SilentlyContinue
+
+            if ($result.TcpTestSucceeded) {
+              $connected = $true
+              break
+            }
+
+            Start-Sleep -Seconds 5
+          }
+
+          if (-not $connected) {
+            throw "RDP connection test failed."
+          }
+
+          Write-Host "RDP connectivity successful."
+
+      - name: Display Connection Information
+        shell: pwsh
+        run: |
+          Write-Host "============================"
+          Write-Host "RDP ACCESS"
+          Write-Host "============================"
+          Write-Host "Address: $env:TAILSCALE_IP"
+          Write-Host "Username: RDP"
+          Write-Host "Password: Use your RDP_PASSWORD secret"
+          Write-Host "============================"
+
+      - name: Maintain Session
+        shell: pwsh
+        run: |
+          Write-Host "RDP SESSION ACTIVE"
+
+          while ($true) {
+            Write-Host "[$(Get-Date)] RDP is running."
+
+            Start-Sleep -Seconds 60
+          }
